@@ -78,6 +78,11 @@ const CRON_USER_TIMEOUT_MS = 5000;
 // latency is invisible, while a per-tick check would double the per-address
 // subrequest fan-out and halve the ~1000-address subrequest ceiling.
 const DISPENSER_CHECK_INTERVAL_TICKS = 5;
+// An address the pool hasn't returned for this long (it 404s addresses it has
+// dropped) is polled once per DORMANT_CHECK_INTERVAL_TICKS instead of every
+// tick. Its subscriptions stay active: block alerts and widgets still work.
+const DORMANT_AFTER_MS = 24 * 60 * 60 * 1000;
+const DORMANT_CHECK_INTERVAL_TICKS = 60;
 const CRON_USER_DEADLINE_MS = 45_000;
 const CRON_DURATION_WARNING_MS = 52_000;
 // After a recovery, a repeat offline crossing within this window is withheld
@@ -118,6 +123,7 @@ interface CronSummaryInput {
   flapSuppressed?: number; // crossings/pairs absorbed by the flap cooldown
   stateWrites?: number; // user_state rows written (changed addresses only)
   snapshotWrites?: number; // widget_user_snapshots rows written
+  dormantAddresses?: number; // unknown to the pool for a day; polled hourly
 }
 
 export interface CronSummary extends CronSummaryInput {
@@ -194,24 +200,61 @@ export function getUserRotationOffset(
 }
 
 /**
- * Deterministic rotating shard for dispenser checks: each address hashes to a
- * fixed slot in [0, DISPENSER_CHECK_INTERVAL_TICKS) and is checked on the ticks
- * whose minute index lands on that slot — every address exactly once per
- * interval, ~1/N of them per tick.
+ * Deterministic rotating shard: each address hashes to a fixed slot in
+ * [0, intervalTicks) and is due on the ticks whose minute index lands on that
+ * slot — every address exactly once per interval, ~1/N of them per tick.
  */
-export function shouldCheckDispenser(
+function isAddressSlot(
   address: string,
-  scheduledTime: number
+  scheduledTime: number,
+  intervalTicks: number
 ): boolean {
   const tick = Math.floor(scheduledTime / 60_000);
   let hash = 5381;
   for (let i = 0; i < address.length; i++) {
     hash = (Math.imul(hash, 33) ^ address.charCodeAt(i)) >>> 0;
   }
-  return (
-    tick % DISPENSER_CHECK_INTERVAL_TICKS ===
-    hash % DISPENSER_CHECK_INTERVAL_TICKS
-  );
+  return tick % intervalTicks === hash % intervalTicks;
+}
+
+/** Whether this tick is the address's turn for a dispenser reward check. */
+export function shouldCheckDispenser(
+  address: string,
+  scheduledTime: number
+): boolean {
+  return isAddressSlot(address, scheduledTime, DISPENSER_CHECK_INTERVAL_TICKS);
+}
+
+/** Whether this tick is a dormant address's turn to be polled. */
+export function shouldCheckDormant(
+  address: string,
+  scheduledTime: number
+): boolean {
+  return isAddressSlot(address, scheduledTime, DORMANT_CHECK_INTERVAL_TICKS);
+}
+
+/**
+ * Addresses the pool hasn't successfully returned for DORMANT_AFTER_MS. Every
+ * successful poll keeps the widget snapshot fresh, so its age is the time since
+ * the last success; a newly registered device also earns a day of normal polling.
+ *
+ * When most addresses look dormant the pool itself has been down, not dropping
+ * addresses, so none are: a recovery must not leave everyone on hourly checks.
+ */
+export function findDormantAddresses(
+  subsByAddress: Map<string, PushSubscription[]>,
+  userStates: Map<string, CronUserState>,
+  nowMs: number
+): Set<string> {
+  const dormant = new Set<string>();
+  for (const [address, subs] of subsByAddress) {
+    const lastSeen = Math.max(
+      userStates.get(address)?.snapshot_fetched_at ?? 0,
+      ...subs.map((sub) => sub.created_at * 1000)
+    );
+    if (nowMs - lastSeen > DORMANT_AFTER_MS) dormant.add(address);
+  }
+  return dormant.size * 2 > subsByAddress.size ? new Set() : dormant;
 }
 
 /** Per-tier assigned-slot counts (admin grants appear as the "override" tier). */
@@ -505,6 +548,7 @@ export async function runCronJob(env: Env, scheduledTime: number): Promise<void>
   let flapSuppressed = 0;
   let stateWrites = 0;
   let snapshotWrites = 0;
+  let dormantAddresses = 0;
   console.log('Cron job started');
 
   // Single-flight: a duplicate dispatch of this same scheduled tick shares
@@ -602,7 +646,15 @@ export async function runCronJob(env: Env, scheduledTime: number): Promise<void>
     const entries = [...subsByAddress.entries()];
     totalAddresses = entries.length;
     const offset = getUserRotationOffset(scheduledTime, entries.length);
-    const orderedEntries = entries.slice(offset).concat(entries.slice(0, offset));
+    const dormant = findDormantAddresses(subsByAddress, userStates, runStartedAt);
+    dormantAddresses = dormant.size;
+    const orderedEntries = entries
+      .slice(offset)
+      .concat(entries.slice(0, offset))
+      .filter(
+        ([address]) =>
+          !dormant.has(address) || shouldCheckDormant(address, scheduledTime)
+      );
 
     // Tier → asset names for reward notification bodies. One subrequest, only
     // when at least one address is in this tick's dispenser shard; failure just
@@ -637,7 +689,9 @@ export async function runCronJob(env: Env, scheduledTime: number): Promise<void>
               userState: userStates.get(address) ?? null,
             });
             if (result.stateUpdated) updatedAddresses++;
-            else userFailures++;
+            // Expected for a dormant address, so it must not raise a warning
+            // that would hide real failures.
+            else if (!dormant.has(address)) userFailures++;
             flapSuppressed += result.flapSuppressed;
             if (result.stateWritten) stateWrites++;
             if (result.snapshotWritten) snapshotWrites++;
@@ -715,6 +769,7 @@ export async function runCronJob(env: Env, scheduledTime: number): Promise<void>
       flapSuppressed,
       stateWrites,
       snapshotWrites,
+      dormantAddresses,
     });
     console.log(`Cron job completed in ${durationMs}ms`);
   }

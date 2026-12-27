@@ -7,6 +7,7 @@ All notable changes to ParaApp will be documented in this file.
 ### Changed
 - Cut notification-polling database writes by about 93% in simulation: miner state is saved only when it changes, unchanged widget snapshots every ten minutes, and stored state loads in one query per run
 - Overlapping polling runs can no longer both send an alert for the same change
+- Addresses the pool has not recognized for a day are checked hourly instead of every minute, and return to normal on the first successful check; block alerts and widgets keep working throughout
 
 ## [0.7.0] - 2026-11-06
 

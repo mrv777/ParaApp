@@ -216,6 +216,7 @@ curl -X POST https://exp.host/--/api/v2/push/send \
 - A worker is "stale" after 10 minutes without a submission
 - An offline notification follows 5 consecutive successful stale checks; fleet coverage rotates, so this can span multiple one-minute cron ticks
 - When worker comes back online, "back online" notification sent
+- An address the pool has not returned for 24 hours is checked hourly until it reappears (`dormantAddresses` in `cron_summary`); its devices stay subscribed. This is ignored when most addresses are affected, since that means the pool is down
 
 ### Best Difficulty
 - Only notifies if user had a previous best (not first-time)
