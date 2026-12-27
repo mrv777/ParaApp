@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runCronJob, shouldCheckDispenser } from './cron';
+import { runCronJob, shouldCheckDispenser, shouldCheckDormant } from './cron';
 import { createTestDatabase } from './test-utils/sqlite';
 import type { Env } from './types';
 
@@ -308,5 +308,162 @@ describe('cron database writes', () => {
     await runCronJob({ DB: database.db, PARASITE_API_URL: 'https://pool.test' } as Env, Date.now());
     expect(state()).toEqual(before);
     expect(titles()).toEqual([]);
+  });
+});
+
+describe('dormant addresses', () => {
+  const HOUR = 60 * 60_000;
+  const KNOWN = ['bc1qknown000000000000000000000000001', 'bc1qknown000000000000000000000000002'];
+  const LOST = 'bc1qlost0000000000000000000000000001';
+  let database: ReturnType<typeof createTestDatabase>;
+  let missing: Set<string>;
+  let poolDown: boolean;
+  let polled: string[];
+  let block: string;
+  let titles: string[];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    database = createTestDatabase();
+    database.sqlite.function('unixepoch', () => Math.floor(Date.now() / 1000));
+    for (const level of ['log', 'warn', 'error'] as const) {
+      vi.spyOn(console, level).mockImplementation(() => {});
+    }
+    missing = new Set([LOST]);
+    poolDown = false;
+    polled = [];
+    block = '100';
+    titles = [];
+    database.sqlite.exec("UPDATE pool_state SET last_block_time = '100'");
+    vi.stubGlobal('fetch', vi.fn(async (input: string, options?: RequestInit) => {
+      const { hostname, pathname } = new URL(input);
+      if (hostname !== 'pool.test') {
+        const sent = [JSON.parse(options!.body as string)].flat();
+        titles.push(...sent.map((push) => push.title).filter(Boolean));
+        return Response.json({ data: sent.map(() => ({ status: 'ok', id: 'x' })) });
+      }
+      if (pathname === '/api/pool-stats') {
+        return Response.json({ lastBlockTime: block, highestDifficulty: '1', hashrate: 1, users: 1, workers: 1 });
+      }
+      if (pathname === '/api/dispenser/tiers') return Response.json([]);
+      if (pathname.startsWith('/api/dispenser/')) return new Response(null, { status: 404 });
+      const address = pathname.split('/').at(-1)!;
+      polled.push(address);
+      if (poolDown) return new Response(null, { status: 503 });
+      if (missing.has(address)) return new Response(null, { status: 404 });
+      return Response.json({ hashrate: 1, workers: 0, workerData: [], bestDifficulty: '1' });
+    }));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    database.sqlite.close();
+  });
+
+  function subscribe(address: string, ageMs: number, token = address) {
+    database.sqlite.prepare(
+      'INSERT INTO push_subscriptions(push_token, btc_address, created_at) VALUES (?, ?, ?)'
+    ).run(`ExponentPushToken[${token}]`, address, Math.floor((Date.now() - ageMs) / 1000));
+  }
+
+  function seen(address: string, ageMs: number) {
+    database.sqlite.prepare(
+      "INSERT INTO user_state(btc_address, worker_statuses, best_difficulty) VALUES (?, '{}', '1')"
+    ).run(address);
+    database.sqlite.prepare(
+      "INSERT INTO widget_user_snapshots(btc_address, snapshot_json, fetched_at) VALUES (?, '{}', ?)"
+    ).run(address, Date.now() - ageMs);
+  }
+
+  async function ticks(count: number) {
+    const summaries: { userFailures: number; dormantAddresses: number; warningReasons: string[] }[] = [];
+    for (let i = 0; i < count; i++) {
+      vi.mocked(console.log).mockClear();
+      vi.mocked(console.warn).mockClear();
+      const pending = runCronJob({ DB: database.db, PARASITE_API_URL: 'https://pool.test' } as Env, Date.now());
+      await vi.advanceTimersByTimeAsync(0);
+      await pending;
+      const summary = [...vi.mocked(console.log).mock.calls, ...vi.mocked(console.warn).mock.calls]
+        .flat().find((entry) => typeof entry === 'string' && entry.includes('cron_summary'));
+      summaries.push(JSON.parse(summary as string));
+      vi.setSystemTime(Date.now() + 60_000);
+    }
+    return summaries;
+  }
+
+  const polls = (address: string) => polled.filter((entry) => entry === address).length;
+
+  function setup() {
+    for (const address of KNOWN) {
+      subscribe(address, 90 * 24 * HOUR);
+      seen(address, 5 * 60_000);
+    }
+    subscribe(LOST, 90 * 24 * HOUR);
+  }
+
+  it('polls a long-missing address hourly without raising warnings', async () => {
+    setup();
+    seen(LOST, 48 * HOUR);
+    const summaries = await ticks(120);
+    expect(polls(LOST)).toBe(2);
+    expect(polls(KNOWN[0])).toBe(120);
+    expect(summaries.every((s) => s.dormantAddresses === 1 && s.warningReasons.length === 0)).toBe(true);
+  });
+
+  it('covers an address the pool has never returned', async () => {
+    setup();
+    await ticks(60);
+    expect(polls(LOST)).toBe(1);
+  });
+
+  it('keeps polling every minute, with warnings, during the first day', async () => {
+    setup();
+    seen(LOST, 23 * HOUR);
+    const summaries = await ticks(10);
+    expect(polls(LOST)).toBe(10);
+    expect(summaries.every((s) => s.userFailures === 1 && s.dormantAddresses === 0)).toBe(true);
+  });
+
+  it('returns to every minute after one successful check', async () => {
+    setup();
+    seen(LOST, 48 * HOUR);
+    missing.clear();
+    while (!shouldCheckDormant(LOST, Date.now())) await ticks(1);
+    expect(polls(LOST)).toBe(0);
+    await ticks(11);
+    expect(polls(LOST)).toBe(11);
+  });
+
+  it('gives a newly registered device a day of normal polling', async () => {
+    setup();
+    seen(LOST, 48 * HOUR);
+    subscribe(LOST, 0, 'new-device');
+    await ticks(10);
+    expect(polls(LOST)).toBe(10);
+  });
+
+  it('still sends block alerts to a dormant address', async () => {
+    setup();
+    seen(LOST, 48 * HOUR);
+    block = '101';
+    await ticks(1);
+    expect(titles).toEqual(['Block Found!', 'Block Found!', 'Block Found!']);
+  });
+
+  it('polls everyone every minute through and after a long pool outage', async () => {
+    for (const address of KNOWN) {
+      subscribe(address, 90 * 24 * HOUR);
+      seen(address, 30 * HOUR);
+    }
+    poolDown = true;
+    const down = await ticks(5);
+    expect(down.every((s) => s.userFailures === 2 && s.dormantAddresses === 0)).toBe(true);
+    poolDown = false;
+    const up = await ticks(5);
+    expect(up.every((s) => s.userFailures === 0)).toBe(true);
+    expect(polls(KNOWN[0])).toBe(10);
   });
 });
