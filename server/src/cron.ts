@@ -11,9 +11,10 @@ import type {
   ParasiteWorker,
   PushSubscription,
   DispenserEligibilityResponse,
+  CronUserState,
 } from './types';
 import {
-  getUserState,
+  getAllUserStates,
   upsertUserState,
   getPoolState,
   updatePoolState,
@@ -60,6 +61,10 @@ const WIDGET_PUSH_INTERVAL_SECONDS = 2 * 60 * 60;
 // Per-device floor between event-driven widget refreshes, capped at two/hour
 // to stay within Apple's recommended background-notification budget.
 const WIDGET_EVENT_MIN_INTERVAL_SECONDS = 30 * 60;
+// How often an unchanged address's widget snapshot is rewritten. Must stay well
+// under the /widget/user cache age (30 min) so requests keep hitting the cache.
+// Changed data and imminent widget pushes write immediately regardless.
+const WIDGET_SNAPSHOT_INTERVAL_MS = 10 * 60 * 1000;
 // Community chat: rolling 30-day message retention.
 const CHAT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 // Admin audit trail: keep 90 days.
@@ -111,6 +116,8 @@ interface CronSummaryInput {
   duplicateTick?: boolean;
   topLevelError?: boolean;
   flapSuppressed?: number; // crossings/pairs absorbed by the flap cooldown
+  stateWrites?: number; // user_state rows written (changed addresses only)
+  snapshotWrites?: number; // widget_user_snapshots rows written
 }
 
 export interface CronSummary extends CronSummaryInput {
@@ -282,6 +289,28 @@ function isWidgetEventEligible(
   return sub.last_widget_push_at <= nowSeconds - WIDGET_EVENT_MIN_INTERVAL_SECONDS;
 }
 
+/** Whether the blanket fallback will push this subscription's widget this tick. */
+function isWidgetFallbackDue(
+  sub: PushSubscription,
+  nowSeconds: number
+): boolean {
+  if (sub.widget_updates_enabled !== 1) return false;
+  if (sub.last_widget_push_at == null) return true;
+  return sub.last_widget_push_at <= nowSeconds - WIDGET_PUSH_INTERVAL_SECONDS;
+}
+
+/**
+ * Serialize worker statuses in a stable order, so the pool API returning the
+ * same workers in a different order doesn't look like a state change.
+ */
+export function serializeWorkerStatuses(statuses: WorkerStatusMap): string {
+  return JSON.stringify(
+    Object.fromEntries(
+      Object.entries(statuses).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    )
+  );
+}
+
 /**
  * Parse difficulty string like "1.12T" or "88.2G" to raw number
  * Copied from mobile app for consistency
@@ -348,7 +377,12 @@ export function stepWorkerStatus(
   const carryCooldown = inCooldown ? { cooldownUntil: prev.cooldownUntil } : {};
 
   if (isStale) {
-    const offlineChecks = prev.offlineChecks + 1;
+    // Capped: past the threshold the count carries no information, and letting
+    // it climb would rewrite the row every tick for as long as a worker is down.
+    const offlineChecks = Math.min(
+      prev.offlineChecks + 1,
+      OFFLINE_CHECK_THRESHOLD
+    );
 
     if (!prev.notifiedOffline) {
       if (offlineChecks < OFFLINE_CHECK_THRESHOLD) {
@@ -469,6 +503,8 @@ export async function runCronJob(env: Env, scheduledTime: number): Promise<void>
   let maintenanceFailures = 0;
   let topLevelError = false;
   let flapSuppressed = 0;
+  let stateWrites = 0;
+  let snapshotWrites = 0;
   console.log('Cron job started');
 
   // Single-flight: a duplicate dispatch of this same scheduled tick shares
@@ -556,6 +592,10 @@ export async function runCronJob(env: Env, scheduledTime: number): Promise<void>
     }
     console.log(`Processing ${subsByAddress.size} unique addresses`);
 
+    // Same reasoning for stored state: one query instead of one per address. A
+    // failure aborts the tick rather than treating every address as brand new.
+    const userStates = await getAllUserStates(env.DB);
+
     // Rotate the first address every tick so an upstream outage plus deadline
     // cannot starve the same stable tail forever. Each user performs outgoing
     // operations sequentially, so six workers respect the connection cap.
@@ -594,10 +634,13 @@ export async function runCronJob(env: Env, scheduledTime: number): Promise<void>
             const result = await processUser(env, address, tokens, {
               checkDispenser: shouldCheckDispenser(address, scheduledTime),
               tierAssets,
+              userState: userStates.get(address) ?? null,
             });
             if (result.stateUpdated) updatedAddresses++;
             else userFailures++;
             flapSuppressed += result.flapSuppressed;
+            if (result.stateWritten) stateWrites++;
+            if (result.snapshotWritten) snapshotWrites++;
             allMessages.push(...result.messages);
             for (const token of result.widgetTokens) eventWidgetTokens.add(token);
           } catch (error) {
@@ -670,6 +713,8 @@ export async function runCronJob(env: Env, scheduledTime: number): Promise<void>
       maintenanceFailures,
       topLevelError,
       flapSuppressed,
+      stateWrites,
+      snapshotWrites,
     });
     console.log(`Cron job completed in ${durationMs}ms`);
   }
@@ -758,17 +803,27 @@ async function processUser(
   options: {
     checkDispenser: boolean;
     tierAssets: Map<string, string> | null;
+    userState: CronUserState | null;
   }
 ): Promise<{
   messages: ExpoPushMessage[];
   widgetTokens: string[];
-  stateUpdated: boolean;
+  stateUpdated: boolean; // Address checked successfully, whether or not a row changed
+  stateWritten: boolean;
+  snapshotWritten: boolean;
   flapSuppressed: number;
 }> {
   const messages: ExpoPushMessage[] = [];
   const widgetTokens: string[] = [];
   let flapSuppressed = 0;
-  const fail = { messages, widgetTokens, stateUpdated: false, flapSuppressed };
+  const fail = {
+    messages,
+    widgetTokens,
+    stateUpdated: false,
+    stateWritten: false,
+    snapshotWritten: false,
+    flapSuppressed,
+  };
 
   if (tokens.length === 0) {
     return fail; // Defensive only
@@ -800,16 +855,10 @@ async function processUser(
   const eligibilityResult = options.checkDispenser && remainingNetworkMs > 0
     ? await getDispenserEligibility(env.PARASITE_API_URL, address, remainingNetworkMs)
     : null;
-  await upsertWidgetUserSnapshot(
-    env.DB,
-    address,
-    JSON.stringify(buildUserWidgetSnapshot(address, userData, fetchedAt)),
-    fetchedAt
-  );
 
-  // Tokens were grouped from the single active-subscription scan in
-  // runCronJob; category choices now live on each token.
-  const userState = await getUserState(env.DB, address);
+  // Tokens and stored state both come from the bulk loads in runCronJob;
+  // category choices now live on each token.
+  const { userState } = options;
 
   // Dispenser reward diff. 404 = known zero-slot state (valid baseline); any
   // other failure preserves the stored watermark (dispenserState stays null so
@@ -968,8 +1017,8 @@ async function processUser(
   // Refresh this user's widget when their data actually changed.
   const dataChanged =
     offlineWorkers.length > 0 || onlineWorkers.length > 0 || newBestDiff;
+  const nowSeconds = Math.floor(Date.now() / 1000);
   if (dataChanged) {
-    const nowSeconds = Math.floor(Date.now() / 1000);
     for (const sub of tokens) {
       if (isWidgetEventEligible(sub, nowSeconds)) {
         widgetTokens.push(sub.push_token);
@@ -977,16 +1026,62 @@ async function processUser(
     }
   }
 
-  // Update stored state
-  await upsertUserState(
-    env.DB,
-    address,
-    JSON.stringify(newStatuses),
-    userData.bestDifficulty || '',
-    dispenserState
-  );
+  // Snapshot before state: if this write fails, the unchanged state makes the
+  // next tick detect (and alert on) the same transition again.
+  const snapshotFetchedAt = userState?.snapshot_fetched_at ?? null;
+  const snapshotWritten =
+    dataChanged ||
+    snapshotFetchedAt === null ||
+    fetchedAt - snapshotFetchedAt >= WIDGET_SNAPSHOT_INTERVAL_MS ||
+    tokens.some((sub) => isWidgetFallbackDue(sub, nowSeconds));
+  if (snapshotWritten) {
+    await upsertWidgetUserSnapshot(
+      env.DB,
+      address,
+      JSON.stringify(buildUserWidgetSnapshot(address, userData, fetchedAt)),
+      fetchedAt
+    );
+  }
 
-  return { messages, widgetTokens, stateUpdated: true, flapSuppressed };
+  // Most ticks change nothing, and D1 bills every row written, so only persist
+  // real transitions. A null dispenserState means "not checked this tick".
+  const workerStatuses = serializeWorkerStatuses(newStatuses);
+  const stateWritten =
+    userState === null ||
+    workerStatuses !== userState.worker_statuses ||
+    userData.bestDifficulty !== userState.best_difficulty ||
+    (dispenserState !== null && dispenserState !== userState.dispenser_state);
+  if (stateWritten) {
+    const claimed = await upsertUserState(
+      env.DB,
+      address,
+      workerStatuses,
+      userData.bestDifficulty,
+      dispenserState,
+      userState
+    );
+    if (!claimed) {
+      // An overlapping run changed this row after our bulk load. Drop our
+      // notifications; anything it didn't cover is re-detected next tick.
+      console.log(`State for ${address} changed during this run, skipping`);
+      return {
+        ...fail,
+        messages: [],
+        widgetTokens: [],
+        stateUpdated: true,
+        snapshotWritten,
+      };
+    }
+  }
+
+  return {
+    messages,
+    widgetTokens,
+    stateUpdated: true,
+    stateWritten,
+    snapshotWritten,
+    flapSuppressed,
+  };
 }
 
 async function buildWidgetRefreshMessages(env: Env): Promise<ExpoPushMessage[]> {

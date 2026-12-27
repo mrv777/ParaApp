@@ -5,7 +5,7 @@ compatibility_date = "2025-04-01"  # bumped for SQLite-backed DOs + WS Hibernati
 [vars]
 PARASITE_API_URL = "https://parasite.space"
 CHAT_MODERATION_AI = "off"  # v1: inline filters only; AI layer stubbed/disabled
-CHAT_TRANSLATION_ENABLED = "off" # enable after migration 0015 + Google secret setup
+CHAT_TRANSLATION_ENABLED = "on"  # live since 2026-11-06; needs migration 0015 + the Google secret
 CHAT_TRANSLATION_MONTHLY_LIMIT = "500" # shared non-English attempts, per UTC month
 
 [[d1_databases]]
