@@ -159,7 +159,8 @@ npx wrangler tail --format pretty
 npx wrangler d1 execute paraapp-notifications-db --remote \
   --command "SELECT * FROM push_subscriptions;"
 
-# Check user state (cron updates this)
+# Check user state (cron writes a row only when it changes, so last_checked is
+# the last change, not the last poll; see cron_summary logs for polling health)
 npx wrangler d1 execute paraapp-notifications-db --remote \
   --command "SELECT * FROM user_state;"
 

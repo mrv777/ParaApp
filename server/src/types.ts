@@ -48,7 +48,12 @@ export interface UserState {
   worker_statuses: string | null; // JSON string of WorkerStatusMap
   best_difficulty: string | null; // User's overall best difficulty (e.g., "1.12T")
   dispenser_state: string | null; // JSON watermark of per-tier assigned-slot counts
-  last_checked: number | null;
+  last_checked: number | null; // Last time the cron changed this row, not last poll
+}
+
+/** `user_state` plus the age of the address's widget snapshot, for the cron. */
+export interface CronUserState extends UserState {
+  snapshot_fetched_at: number | null; // Milliseconds; null when no snapshot exists
 }
 
 export interface PoolState {
@@ -59,7 +64,7 @@ export interface PoolState {
 
 // Worker status tracking for offline detection
 export interface WorkerStatusEntry {
-  offlineChecks: number; // Consecutive offline checks (0-5)
+  offlineChecks: number; // Consecutive offline checks, capped at the alert threshold (0-5)
   notifiedOffline: boolean; // Whether we already sent offline notification
   // Offline crossing withheld by the flap cooldown (absorbed if it recovers,
   // sent late if it outlives the cooldown)

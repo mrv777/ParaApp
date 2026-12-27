@@ -1,6 +1,7 @@
 import type {
   NotificationPreferences,
   SubscriptionPreferences,
+  CronUserState,
   UserState,
   PoolState,
   PushSubscription,
@@ -374,31 +375,43 @@ export async function markWidgetPushSent(
 }
 
 /**
- * Get user state for change detection
+ * Load every address's stored state in one query for change detection, keyed by
+ * address. Rejects on failure: callers must not mistake a failed load for "no
+ * state", which would reset watermarks and offline counters.
  */
-export async function getUserState(
-  db: D1Database,
-  btcAddress: string
-): Promise<UserState | null> {
-  return db
-    .prepare('SELECT * FROM user_state WHERE btc_address = ?')
-    .bind(btcAddress)
-    .first<UserState>();
+export async function getAllUserStates(
+  db: D1Database
+): Promise<Map<string, CronUserState>> {
+  const result = await db
+    .prepare(
+      `SELECT user_state.*, widget_user_snapshots.fetched_at AS snapshot_fetched_at
+       FROM user_state
+       LEFT JOIN widget_user_snapshots
+         ON widget_user_snapshots.btc_address = user_state.btc_address`
+    )
+    .all<CronUserState>();
+  return new Map(result.results.map((state) => [state.btc_address, state]));
 }
 
 /**
  * Upsert user state. `dispenserState` is only written when non-null — the
  * dispenser is checked on a slower cadence than the per-minute worker loop, so
  * ticks that didn't check it must preserve the stored watermark.
+ *
+ * `loaded` is the row the caller's decision was based on (null = no row). The
+ * write only lands if the row still matches it, so when cron runs overlap,
+ * exactly one of them owns a transition. Returns false for the loser, which
+ * must not send that transition's notifications.
  */
 export async function upsertUserState(
   db: D1Database,
   btcAddress: string,
   workerStatuses: string,
   bestDifficulty: string,
-  dispenserState: string | null = null
-): Promise<void> {
-  await db
+  dispenserState: string | null,
+  loaded: UserState | null
+): Promise<boolean> {
+  const result = await db
     .prepare(
       `
       INSERT INTO user_state (btc_address, worker_statuses, best_difficulty, dispenser_state, last_checked)
@@ -408,10 +421,22 @@ export async function upsertUserState(
         best_difficulty = excluded.best_difficulty,
         dispenser_state = COALESCE(excluded.dispenser_state, user_state.dispenser_state),
         last_checked = unixepoch()
+      WHERE user_state.worker_statuses IS ?
+        AND user_state.best_difficulty IS ?
+        AND user_state.dispenser_state IS ?
     `
     )
-    .bind(btcAddress, workerStatuses, bestDifficulty, dispenserState)
+    .bind(
+      btcAddress,
+      workerStatuses,
+      bestDifficulty,
+      dispenserState,
+      loaded?.worker_statuses ?? null,
+      loaded?.best_difficulty ?? null,
+      loaded?.dispenser_state ?? null
+    )
     .run();
+  return (result.meta?.changes ?? 0) === 1;
 }
 
 /**
